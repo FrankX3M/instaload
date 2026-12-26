@@ -14,7 +14,7 @@ from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 # ─── Паттерны ссылок ──────────────────────────────────────────────────────────
 
 INSTAGRAM_PATTERN = re.compile(
-    r"https?://(?:www\.)?instagram\.com/(?:[A-Za-z0-9_.]+/)?(?:reels?|p|tv)/[A-Za-z0-9_-]+/?(?:\?[^\s]*)?"
+    r"(?:https?://|(?<!\S))(?:www\.)?instagram\.com/(?:[A-Za-z0-9_.]+/)?(?:reels?|p|tv)/[A-Za-z0-9_-]+/?(?:\?[^\s]*)?"
 )
 TIKTOK_PATTERN = re.compile(
     r"https?://(?:www\.|m\.)?(?:tiktok\.com/@[\w.]+/(?:video|photo)/\d+|(?:vm|vt)\.tiktok\.com/[A-Za-z0-9]+|"
@@ -49,6 +49,11 @@ _KEEP_PARAMS = {
 
 def extract_urls(text: str) -> list[tuple[str, str]]:
     """[(platform, url), ...] в порядке появления в тексте, без дубликатов."""
+    return parse_message_links(text)[0]
+
+
+def parse_message_links(text: str) -> tuple[list[tuple[str, str]], bool]:
+    """Распознаём ссылки по исходному тексту, в очередь передаём полные URL."""
     found: list[tuple[int, str, str]] = []
     for platform, pattern, _ in PLATFORMS:
         for m in pattern.finditer(text):
@@ -56,11 +61,17 @@ def extract_urls(text: str) -> list[tuple[str, str]]:
     found.sort()
     seen: set[str] = set()
     result: list[tuple[str, str]] = []
-    for _, platform, url in found:
+    end = 0
+    link_only = bool(found)
+    for start, platform, raw in found:
+        if text[end:start].strip():
+            link_only = False
+        end = max(end, start + len(raw))
+        url = raw if raw.startswith(("https://", "http://")) else "https://" + raw
         if url not in seen:
             seen.add(url)
             result.append((platform, url))
-    return result
+    return result, link_only and not text[end:].strip()
 
 
 def clean_url(url: str, platform: str) -> str:

@@ -36,7 +36,7 @@ from telegram.ext import (
 )
 
 from . import config, kinescope, media, sender, tagging
-from .links import LABELS, build_caption, clean_url, extract_urls, source_line  # noqa: F401
+from .links import LABELS, build_caption, clean_url, extract_urls, parse_message_links, source_line  # noqa: F401
 from .cookies import CookieError, CookieStore, looks_like_header_string, summarize, write_back_shared
 from .state import State
 
@@ -528,15 +528,7 @@ class InstaloadBot:
             await message.reply_text("пизда")
             return
 
-        urls = extract_urls(text)
-        if not urls:
-            return
-
-        rest = text
-        for _, u in urls:
-            rest = rest.replace(u, "")
-        link_only = not rest.strip()
-
+        urls, link_only = parse_message_links(text)
         for platform, url in urls:
             await self.enqueue(message, platform, url, uid, link_only)
 

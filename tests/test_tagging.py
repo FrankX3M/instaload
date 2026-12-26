@@ -204,3 +204,19 @@ def test_enqueue_and_process_with_branch_settings(tmp_path, monkeypatch, with_so
     text = message.reply_video.await_args.kwargs["caption"]
     assert text.startswith("Моя &amp; твоя\n\nСвет &lt;луны&gt;") and "#посмотреть" in text
     assert "igsh" not in text and ("Источник" in text) == with_source
+
+
+@pytest.mark.parametrize("mode", ["off", "on", "comments"])
+def test_bare_reels_goes_into_queue(tmp_path, mode):
+    bot = InstaloadBot.__new__(InstaloadBot)
+    bot.state = State(tmp_path / "state.json")
+    bot.state.set_tag_mode(-5, mode)
+    bot.queue, bot.pending, bot.active, bot.waiting_caption = asyncio.Queue(), {}, {}, set()
+    message = SimpleNamespace(text="instagram.com/reels/DhX5fZpJR5R/", chat_id=-5,
+                              chat=SimpleNamespace(type="supergroup"),
+                              from_user=SimpleNamespace(id=1), reply_text=AsyncMock())
+    asyncio.run(bot.on_text(SimpleNamespace(message=message), None))
+    job = bot.queue.get_nowait()
+    assert job.link_only and job.url == "https://" + message.text
+    assert job.platform == "instagram"
+    assert "Скачиваю" in message.reply_text.await_args.args[0]

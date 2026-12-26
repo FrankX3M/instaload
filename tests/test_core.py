@@ -211,3 +211,16 @@ def test_build_ytdlp_cmd_kinescope(tmp_path):
     assert "--cookies" not in cmd and cmd[-1] == m3u8
     # у остальных платформ Referer не добавляется
     assert "--referer" not in media.build_ytdlp_cmd("https://youtu.be/x", "youtube", tmp_path, "480", None)
+
+
+def test_bare_instagram_reels_normalized_before_deduplication():
+    raw = "instagram.com/reels/DhX5fZpJR5R/"
+    full = "https://" + raw
+    assert extract_urls(raw) == [("instagram", full)]
+    assert links.parse_message_links(raw + "\n" + full) == ([("instagram", full)], True)
+    assert links.parse_message_links(raw + " #на_вечер") == ([("instagram", full)], False)
+    assert links.parse_message_links("Смотри " + raw)[1] is False
+    assert extract_urls("www.instagram.com/reel/Ab_c/?igsh=abc") == [
+        ("instagram", "https://www.instagram.com/reel/Ab_c/?igsh=abc")]
+    assert extract_urls("user@instagram.com/reels/abc/ evilinstagram.com/reel/abc/") == []
+    assert extract_urls("https://example.com/instagram.com/reels/abc/") == []
