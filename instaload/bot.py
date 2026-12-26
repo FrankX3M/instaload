@@ -38,7 +38,7 @@ from telegram.ext import (
     ContextTypes, Defaults, MessageHandler, filters,
 )
 
-from . import config, film, film_ai, kinescope, media, sender, tagging
+from . import config, film, film_ai, film_catalog, kinescope, media, sender, tagging
 from .links import LABELS, build_caption, clean_url, extract_urls, parse_message_links, source_line  # noqa: F401
 from .cookies import CookieError, CookieStore, looks_like_header_string, summarize, write_back_shared
 from .state import State
@@ -674,8 +674,14 @@ class InstaloadBot:
             if not current:
                 return None
             data = await asyncio.wait_for(film_ai.identify(current.key, evidence, images), timeout=19)
-            caption = film_ai.render(data, evidence, job.caption, job.source, job.message.text or "")
-            if self.films.note(job.chat_id, job.film_version, "готово"):
+            card = None
+            try:
+                card = await asyncio.wait_for(film_catalog.lookup(data), timeout=6.5)
+            except Exception as exc:
+                log.info("%s пропускаю каталог: %s", job.tag, type(exc).__name__)
+            caption = film_ai.render(data, evidence, job.caption, job.source, job.message.text or "", card)
+            result = "готово · IMDb " + card.rating if card and card.rating else "готово · без оценки IMDb"
+            if self.films.note(job.chat_id, job.film_version, result):
                 return caption
         except Exception as exc:
             reason = type(exc).__name__
