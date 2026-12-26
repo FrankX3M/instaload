@@ -35,7 +35,7 @@ from telegram.ext import (
     ContextTypes, Defaults, MessageHandler, filters,
 )
 
-from . import config, kinescope, media, sender
+from . import config, kinescope, media, sender, tagging
 from .links import LABELS, build_caption, clean_url, extract_urls, source_line  # noqa: F401
 from .cookies import CookieError, CookieStore, looks_like_header_string, summarize, write_back_shared
 from .state import State
@@ -62,7 +62,7 @@ class Job:
     chat_id: int
     user_id: int | None        # None для постов канала
     quality: str
-    caption: str | None        # готовая HTML-подпись (текст админа + ссылка на источник)
+    caption: str | None        # текст админа до экранирования и добавления источника
     source: str | None         # строка «🔗 Источник» для частей/альбомов
     link_only: bool
     created_at: float = field(default_factory=time.time)
@@ -108,6 +108,7 @@ class InstaloadBot:
         )
         app.add_handler(CommandHandler("start", self.cmd_start))
         app.add_handler(CommandHandler("help", self.cmd_start))
+        app.add_handler(CommandHandler("tags", self.cmd_tags))
         app.add_handler(CommandHandler("caption", self.cmd_caption))
         app.add_handler(CommandHandler("quality", self.cmd_quality))
         app.add_handler(CommandHandler("cancel", self.cmd_cancel))
@@ -128,6 +129,7 @@ class InstaloadBot:
             BotCommand("cookies", "Мои cookies Instagram: статус и как добавить"),
             BotCommand("cookies_delete", "Удалить мои cookies Instagram"),
             BotCommand("quality", "Качество YouTube: 360 / 480 / 720p"),
+            BotCommand("tags", "Поисковые теги видео в этом чате"),
             BotCommand("caption", "Подпись под медиа (админ)"),
             BotCommand("cancel", "Отменить ввод подписи"),
         ])
@@ -194,12 +196,35 @@ class InstaloadBot:
             f"{cookies_line}\n\n"
             "⚙️ <b>Команды:</b>\n"
             "/cookies — добавить свои cookies Instagram (только в личке)\n"
+            "/tags — поисковые теги для видео в этом чате\n"
             "/quality — качество YouTube (360 / 480 / 720p)\n"
             "/start — это сообщение"
             f"{admin_section}\n\n"
             "ℹ️ Ссылки обрабатываются по очереди. Видео больше 50 МБ режется на части, "
             "для YouTube бот сначала пытается подобрать качество, которое влезет целиком.",
             parse_mode=ParseMode.HTML
+        )
+
+    async def cmd_tags(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        message = self.msg(update)
+        if not message:
+            return
+        if context.args:
+            if not self.is_admin(message.from_user.id if message.from_user else None):
+                await message.reply_text("Менять режим тегов может только администратор бота.")
+                return
+            mode = context.args[0].lower()
+            if len(context.args) != 1 or mode not in ("off", "on", "comments"):
+                await message.reply_text("Выбери /tags on, /tags comments или /tags off.")
+                return
+            self.state.set_tag_mode(message.chat_id, mode)
+        current = self.state.tag_modes.get(message.chat_id, "off")
+        await message.reply_text(
+            f"Теги новых видео в этом чате · {current}\n"
+            "/tags on — заголовок, описание и хештеги\n"
+            "/tags comments — также частые слова из комментариев Instagram и YouTube\n"
+            "/tags off — выключить\n\n"
+            "Добавь свои #теги к ссылке. В чате ищи по фразе или нажми на хештег."
         )
 
     # ── /caption ────────────────────────────────────────────────────────────
@@ -536,7 +561,7 @@ class InstaloadBot:
         job = Job(
             id=secrets.token_hex(3), url=url, platform=platform, message=message, status=status,
             chat_id=message.chat_id, user_id=uid, quality=quality,
-            caption=build_caption(url, platform, self.state.caption, with_source=config.SOURCE_LINK),
+            caption=self.state.caption,
             source=source_line(clean_url(url, platform), platform) if config.SOURCE_LINK else None,
             link_only=link_only,
         )
@@ -576,6 +601,21 @@ class InstaloadBot:
         with contextlib.suppress(TelegramError):
             await status.edit_text(text)
 
+    async def _video_caption(self, job: Job, metadata: dict, tmp_dir: Path,
+                             cookies_copy: Path | None, mode: str, preview: list) -> str | None:
+        comments = preview if mode == "comments" else []
+        if mode == "comments" and len(comments) < 2 and job.platform in ("instagram", "youtube"):
+            await self._edit(job.status, "🔎 Собираю теги из обсуждения…")
+            try:
+                comments = await media.fetch_comments(job.url, job.platform, tmp_dir, cookies_copy)
+            except Exception as exc:
+                log.warning("%s комментарии недоступны (%s)", job.tag, type(exc).__name__)
+        try:
+            return tagging.html_caption(job.caption, job.source, metadata, comments, job.message.text or "")
+        except Exception as exc:
+            log.warning("%s пропускаю теги (%s)", job.tag, type(exc).__name__)
+            return build_caption(job.url, job.platform, job.caption, with_source=bool(job.source))
+
     async def process(self, job: Job) -> None:
         label = LABELS[job.platform]
         qinfo = f" ({job.quality}p)" if job.platform == "youtube" else ""
@@ -593,6 +633,8 @@ class InstaloadBot:
                 shutil.copyfile(cookies_src, cookies_copy)
                 os.chmod(cookies_copy, 0o600)
 
+            tag_mode = self.state.tag_modes.get(job.chat_id, "off")
+            metadata, preview = {}, []
             files: list[Path] = []
             error = ""
             dl_url, referer = job.url, None
@@ -606,7 +648,8 @@ class InstaloadBot:
             res = None
             if dl_url:
                 res = await media.download_ytdlp(dl_url, job.platform, tmp_dir, job.quality,
-                                                 cookies_copy, referer)
+                                                 cookies_copy, referer, tag_mode)
+                metadata, preview = res.metadata, res.preview
                 files, error = res.files, res.error
                 if res.detail and not files:
                     log.warning("%s yt-dlp: %s", job.tag, res.detail.replace("\n", " | "))
@@ -621,12 +664,18 @@ class InstaloadBot:
                     self.cookies.save_meta(job.user_id, meta)  # type: ignore[arg-type]
                 if hres.files:
                     files = hres.files
+                    metadata = {"description": hres.description}
                 elif hres.error and not hres.skipped:
                     log.warning("%s instaloader: %s", job.tag, hres.error)
                     error = error or (
                         "Instagram требует авторизацию. Добавь свои cookies: /cookies"
                         if "авториз" in hres.error or "login" in hres.error.lower() else ""
                     )
+
+            if tag_mode != "off" and any(media.classify_file(f) == "video" for f in files):
+                caption = await self._video_caption(job, metadata, tmp_dir, cookies_copy, tag_mode, preview)
+            else:
+                caption = build_caption(job.url, job.platform, job.caption, with_source=bool(job.source))
 
             # сохраняем обновлённые cookies (ротация Instagram)
             if cookies_copy and job.platform == "instagram":
@@ -664,7 +713,7 @@ class InstaloadBot:
             await self._edit(job.status, f"📤 Отправляю видео по частям ({n})…" if is_parts
                              else f"📤 Отправляю альбом ({n} файлов)…" if n > 1 else "📤 Отправляю…")
 
-            await sender.send_files(job.message, files, job.caption, job.source, parts=is_parts)
+            await sender.send_files(job.message, files, caption, job.source, parts=is_parts)
 
             with contextlib.suppress(TelegramError):
                 await job.status.delete()

@@ -114,7 +114,12 @@ def main() -> int:
     for ext in ("jpg", "jpeg", "png", "webp", "mp4"):
         files.extend(glob.glob(os.path.join(args.out, f"*.{ext}")))
     files = sorted(set(files), key=natural_key)
-    emit(ok=bool(files), username=username, files=files,
+    # Отсутствие подписи не должно ломать уже скачанную карусель.
+    try:
+        description = (post.caption or "")[:6000]
+    except Exception:
+        description = ""
+    emit(ok=bool(files), username=username, files=files, description=description,
          error="" if files else "instaloader ничего не скачал")
     return 0 if files else 9
 

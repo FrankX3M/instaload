@@ -165,8 +165,14 @@ def yt_format(quality: str) -> str:
     return "/".join(parts)
 
 
+_META = "INSTALOAD_META:"
+_PREVIEW = "INSTALOAD_PREVIEW:"
+_COMMENT_TEMPLATE = "%(comments.:20.{author_id,text})j"
+
+
 def build_ytdlp_cmd(url: str, platform: str, tmp_dir: Path, quality: str,
-                    cookies_file: Path | None, referer: str | None = None) -> list[str]:
+                    cookies_file: Path | None, referer: str | None = None,
+                    tag_mode: str = "off") -> list[str]:
     cmd = [
         config.YTDLP_BIN,
         "--no-warnings", "--quiet", "--no-progress", "--no-colors",
@@ -181,7 +187,12 @@ def build_ytdlp_cmd(url: str, platform: str, tmp_dir: Path, quality: str,
         "--ffmpeg-location", str(Path(config.FFMPEG_BIN).parent),
         "--merge-output-format", "mp4",
     ]
+    if tag_mode != "off" and platform != "kinescope":
+        cmd += ["--print", "after_move:" + _META + "%(.{title,description,tags})j"]
     if platform == "instagram":
+        # Иногда в самом посте уже есть комментарии. Не запрашиваем их повторно.
+        if tag_mode == "comments":
+            cmd += ["--print", "after_move:" + _PREVIEW + _COMMENT_TEMPLATE]
         cmd += ["--format", "b[ext=mp4]/b", "--yes-playlist"]
     elif platform == "tiktok":
         cmd += ["--format", "b[ext=mp4]/b", "--no-playlist"]
@@ -204,6 +215,8 @@ class DownloadResult:
     error: str = ""           # короткое объяснение для пользователя
     detail: str = ""          # хвост stderr для логов
     timed_out: bool = False
+    metadata: dict = field(default_factory=dict)
+    preview: list = field(default_factory=list)
 
     @property
     def ok(self) -> bool:
@@ -236,8 +249,9 @@ def explain_ytdlp_error(stderr: str) -> str:
 
 
 async def download_ytdlp(url: str, platform: str, tmp_dir: Path, quality: str,
-                         cookies_file: Path | None, referer: str | None = None) -> DownloadResult:
-    cmd = build_ytdlp_cmd(url, platform, tmp_dir, quality, cookies_file, referer)
+                         cookies_file: Path | None, referer: str | None = None,
+                         tag_mode: str = "off") -> DownloadResult:
+    cmd = build_ytdlp_cmd(url, platform, tmp_dir, quality, cookies_file, referer, tag_mode)
     before = {p.name for p in tmp_dir.iterdir()}
     res = await run(cmd, timeout=config.DOWNLOAD_TIMEOUT_SEC, cwd=tmp_dir)
 
@@ -246,7 +260,21 @@ async def download_ytdlp(url: str, platform: str, tmp_dir: Path, quality: str,
                               detail=res.stderr_tail(), timed_out=True)
 
     files: list[Path] = []
-    for line in res.stdout.splitlines():
+    metadata, preview = {}, []
+    for line in res.stdout.split("\n"):
+        if line.startswith((_META, _PREVIEW)):
+            prefix = _META if line.startswith(_META) else _PREVIEW
+            try:
+                record = json.loads(line[len(prefix):])
+            except (ValueError, RecursionError):
+                continue
+            if prefix == _META and isinstance(record, dict) and not metadata:
+                metadata = record
+            elif prefix == _PREVIEW and isinstance(record, list) and not preview:
+                preview = record[:20]
+            continue
+        if not line.strip():
+            continue
         p = Path(line.strip())
         if p.is_file() and classify_file(p) != "unknown" and p.stat().st_size > 0:
             files.append(p)
@@ -257,8 +285,32 @@ async def download_ytdlp(url: str, platform: str, tmp_dir: Path, quality: str,
     files = sorted(set(files), key=natural_key)
 
     if files:
-        return DownloadResult(files=files, detail=res.stderr_tail())
+        return DownloadResult(files=files, detail=res.stderr_tail(), metadata=metadata, preview=preview)
     return DownloadResult(error=explain_ytdlp_error(res.stderr), detail=res.stderr_tail())
+
+
+async def fetch_comments(url: str, platform: str, tmp_dir: Path, cookies_file: Path | None) -> list:
+    """Отдельная попытка без скачивания медиа. Не влияет на успешность загрузки."""
+    if platform not in {"instagram", "youtube"}:
+        return []
+    cmd = [
+        config.YTDLP_BIN, "--simulate", "--quiet", "--no-warnings", "--write-comments",
+        "--print", _COMMENT_TEMPLATE, "--no-playlist", "--playlist-items", "1",
+        "--socket-timeout", "4", "--retries", "0", "--extractor-retries", "0",
+        "--cache-dir", str(config.YTDLP_CACHE_DIR),
+    ]
+    if platform == "youtube":
+        cmd += ["--extractor-args", "youtube:max_comments=20,20,0;comment_sort=top"]
+    if cookies_file:
+        cmd += ["--cookies", str(cookies_file)]
+    res = await run([*cmd, "--", url], timeout=10, cwd=tmp_dir)
+    if not res.ok:
+        return []
+    try:
+        comments = json.loads(res.stdout)
+    except (ValueError, RecursionError):
+        return []
+    return comments[:20] if isinstance(comments, list) else []
 
 
 async def ytdlp_version() -> str:
@@ -283,6 +335,7 @@ class HelperResult:
     files: list[Path] = field(default_factory=list)
     error: str = ""
     skipped: bool = False   # пост — обычное видео, instaloader не нужен
+    description: str = ""
 
 
 async def _run_helper(args: list[str], timeout: float, cwd: Path | None = None) -> HelperResult:
@@ -301,6 +354,7 @@ async def _run_helper(args: list[str], timeout: float, cwd: Path | None = None) 
         files=[Path(f) for f in data.get("files", []) if os.path.isfile(f)],
         error=str(data.get("error") or ""),
         skipped=bool(data.get("skipped")),
+        description=data.get("description") or "",
     )
 
 

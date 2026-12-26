@@ -1,7 +1,7 @@
 """
 Персистентное состояние бота — один JSON-файл с атомарной записью.
 
-Хранится немного: глобальная подпись, качество YouTube по чатам, счётчики.
+Хранится немного: глобальная подпись, качество YouTube и теги по чатам, счётчики.
 Redis/SQLite для этого не нужны (см. аудит, п. 6.1).
 """
 
@@ -22,6 +22,7 @@ class State:
     def __init__(self, path: Path):
         self.path = path
         self.caption: str | None = None
+        self.tag_modes: dict[int, str] = {}
         self.quality: dict[int, str] = {}
         self.stats: dict[str, int] = {"done": 0, "failed": 0}
         self.started_at = time.time()
@@ -39,6 +40,10 @@ class State:
             return
         self.caption = data.get("caption") or None
         self.quality = {int(k): str(v) for k, v in (data.get("quality") or {}).items()}
+        modes = data.get("tag_modes")
+        if isinstance(modes, dict):
+            self.tag_modes = {int(k): v for k, v in modes.items()
+                              if k.removeprefix("-").isdecimal() and v in ("on", "comments")}
         saved_stats = data.get("stats") or {}
         self.stats["done"] = int(saved_stats.get("done", 0))
         self.stats["failed"] = int(saved_stats.get("failed", 0))
@@ -48,6 +53,7 @@ class State:
     def save(self) -> None:
         data = {
             "caption": self.caption,
+            "tag_modes": self.tag_modes,
             "quality": {str(k): v for k, v in self.quality.items()},
             "stats": self.stats,
         }
@@ -57,6 +63,15 @@ class State:
 
     def set_caption(self, text: str | None) -> None:
         self.caption = text or None
+        self.save()
+
+    def set_tag_mode(self, chat_id: int, mode: str) -> None:
+        if mode == "off":
+            self.tag_modes.pop(chat_id, None)
+        elif mode in ("on", "comments"):
+            self.tag_modes[chat_id] = mode
+        else:
+            raise ValueError(mode)
         self.save()
 
     def set_quality(self, chat_id: int, q: str) -> None:
