@@ -17,13 +17,16 @@ import contextlib
 import html
 import logging
 import os
+import re
 import secrets
 import shutil
 import tempfile
 import time
 from dataclasses import dataclass, field
+from functools import cached_property
 from pathlib import Path
 
+import httpx
 from telegram import (
     BotCommand, InlineKeyboardButton, InlineKeyboardMarkup,
     LinkPreviewOptions, Message, Update,
@@ -35,7 +38,7 @@ from telegram.ext import (
     ContextTypes, Defaults, MessageHandler, filters,
 )
 
-from . import config, kinescope, media, sender, tagging
+from . import config, film, film_ai, kinescope, media, sender, tagging
 from .links import LABELS, build_caption, clean_url, extract_urls, parse_message_links, source_line  # noqa: F401
 from .cookies import CookieError, CookieStore, looks_like_header_string, summarize, write_back_shared
 from .state import State
@@ -66,6 +69,7 @@ class Job:
     source: str | None         # строка «🔗 Источник» для частей/альбомов
     link_only: bool
     created_at: float = field(default_factory=time.time)
+    film_version: str | None = None
 
     @property
     def tag(self) -> str:
@@ -106,6 +110,11 @@ class InstaloadBot:
             .media_write_timeout(config.TG_MEDIA_WRITE_TIMEOUT)
             .build()
         )
+        # Ключ должен обрабатываться раньше /caption, URL и любого другого ввода.
+        app.add_handler(MessageHandler(filters.TEXT & filters.Regex(film.SECRET), self.on_film_key))
+        app.add_handler(MessageHandler(filters.UpdateType.CHANNEL_POST & filters.Regex(
+            r"^/film(?:@\w+)?\s*$"), self.cmd_film))
+        app.add_handler(CommandHandler("film", self.cmd_film, filters=filters.UpdateType.MESSAGE))
         app.add_handler(CommandHandler("start", self.cmd_start))
         app.add_handler(CommandHandler("help", self.cmd_start))
         app.add_handler(CommandHandler("tags", self.cmd_tags))
@@ -129,9 +138,10 @@ class InstaloadBot:
             BotCommand("cookies", "Мои cookies Instagram: статус и как добавить"),
             BotCommand("cookies_delete", "Удалить мои cookies Instagram"),
             BotCommand("quality", "Качество YouTube: 360 / 480 / 720p"),
+            BotCommand("film", "Фильм · настройка DeepSeek для группы или канала"),
             BotCommand("tags", "Поисковые теги видео в этом чате"),
             BotCommand("caption", "Подпись под медиа (админ)"),
-            BotCommand("cancel", "Отменить ввод подписи"),
+            BotCommand("cancel", "Отменить ввод подписи или ключа"),
         ])
         removed, freed = cleanup_stale_tmp()
         log.info("startup cleanup: %d папок, %.1f МБ", removed, freed)
@@ -172,6 +182,10 @@ class InstaloadBot:
         message = self.msg(update)
         if not message:
             return
+        if (message.chat.type == ChatType.PRIVATE and not message.forward_origin and context.args
+                and re.fullmatch(r"film_-[1-9]\d{0,18}_(?:me|all)", context.args[0]) and update.message):
+            await self._film_setup(message, context.bot, context.args[0].split("_")[1:])
+            return
         uid = message.from_user.id if message.from_user else None
         has_cookies = self.cookies.has(uid)
         admin_section = (
@@ -196,6 +210,7 @@ class InstaloadBot:
             f"{cookies_line}\n\n"
             "⚙️ <b>Команды:</b>\n"
             "/cookies — добавить свои cookies Instagram (только в личке)\n"
+            "/film — подключить DeepSeek для видео в группе или канале\n"
             "/tags — поисковые теги для видео в этом чате\n"
             "/quality — качество YouTube (360 / 480 / 720p)\n"
             "/start — это сообщение"
@@ -204,6 +219,38 @@ class InstaloadBot:
             "для YouTube бот сначала пытается подобрать качество, которое влезет целиком.",
             parse_mode=ParseMode.HTML
         )
+
+    @cached_property
+    def films(self):
+        return film.Profiles(self.state.path.parent)
+
+    async def _film_setup(self, message, bot, args):
+        try:
+            if message.chat.type == ChatType.PRIVATE:
+                self.waiting_caption.discard(message.chat_id)
+            await self.films.command(message, bot, args)
+        except Exception as exc:
+            if message.chat.type == ChatType.PRIVATE:
+                self.films.cancel(message.chat_id)
+            log.warning("film setup: %s", type(exc).__name__)
+            await bot.send_message(message.chat_id, "Не удалось настроить Фильм. Проверьте ID и права бота и администратора.")
+
+    async def cmd_film(self, update, context):
+        message = self.msg(update)
+        if message and not message.forward_origin:
+            await self._film_setup(message, context.bot, context.args or [])
+
+    async def on_film_key(self, update, context):
+        message = self.msg(update)
+        if not message:
+            return
+        try:
+            await self.films.secret(message, context.bot)
+        except Exception as exc:
+            log.warning("film setup failed: %s", type(exc).__name__)
+            with contextlib.suppress(TelegramError):
+                await context.bot.send_message(message.chat_id,
+                    "Не удалось подключить ключ. Проверьте доступность DeepSeek и права бота.")
 
     async def cmd_tags(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         message = self.msg(update)
@@ -298,6 +345,9 @@ class InstaloadBot:
     async def cmd_cancel(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         message = self.msg(update)
         if not message:
+            return
+        if message.chat.type == ChatType.PRIVATE and self.films.cancel(message.chat_id):
+            await message.reply_text("Ввод ключа отменён.")
             return
         if message.chat_id in self.waiting_caption:
             self.waiting_caption.discard(message.chat_id)
@@ -557,6 +607,13 @@ class InstaloadBot:
             source=source_line(clean_url(url, platform), platform) if config.SOURCE_LINK else None,
             link_only=link_only,
         )
+        if platform in ("instagram", "tiktok", "youtube") and message.chat.type != ChatType.PRIVATE:
+            try:
+                profile = self.films.read(job.chat_id)
+                if profile and profile.matches(uid, message.chat.type == ChatType.CHANNEL):
+                    job.film_version = profile.version
+            except Exception as exc:
+                log.warning("%s film profile: %s", job.tag, type(exc).__name__)
         self.pending[uid] = self.pending.get(uid, 0) + 1
         self.queue.put_nowait(job)
         log.info("%s поставлена в очередь: %s (впереди %d)", job.tag, url, ahead)
@@ -593,8 +650,44 @@ class InstaloadBot:
         with contextlib.suppress(TelegramError):
             await status.edit_text(text)
 
+    async def _film_caption(self, job, video, metadata, comments):
+        """Проверяем права и текущую привязку перед каждым платным вызовом."""
+        def note(text):
+            self.films.note(job.chat_id, job.film_version, text)
+
+        try:
+            profile = self.films.read(job.chat_id)
+            if (not profile or profile.version != job.film_version or profile.usage() >= film.LIMIT
+                    or not profile.matches(job.user_id, job.message.chat.type == ChatType.CHANNEL)):
+                return None
+            await self._edit(job.status, "🎬 Фильм · проверяю кадры…")
+            images = await film_ai.frames(video)
+            if not images:
+                note("нет кадров или ролик длиннее 5 минут")
+                return None
+            member = await asyncio.wait_for(self.app.bot.get_chat_member(job.chat_id, profile.owner), 6)
+            if member.status not in film.ADMIN:
+                note("у владельца ключа нет прав администратора")
+                return None
+            evidence = film_ai.context(metadata, comments)
+            current = self.films.reserve(job.chat_id, job.film_version)
+            if not current:
+                return None
+            data = await asyncio.wait_for(film_ai.identify(current.key, evidence, images), timeout=19)
+            caption = film_ai.render(data, evidence, job.caption, job.source, job.message.text or "")
+            if self.films.note(job.chat_id, job.film_version, "готово"):
+                return caption
+        except Exception as exc:
+            reason = type(exc).__name__
+            if isinstance(exc, httpx.HTTPStatusError):
+                reason = "HTTP " + str(exc.response.status_code)
+            log.warning("%s film: %s", job.tag, reason)
+            with contextlib.suppress(Exception):
+                note(reason)
+        return None
+
     async def _video_caption(self, job: Job, metadata: dict, tmp_dir: Path,
-                             cookies_copy: Path | None, mode: str, preview: list) -> str | None:
+                             cookies_copy: Path | None, mode: str, preview: list, video: Path) -> str | None:
         comments = preview if mode == "comments" else []
         if mode == "comments" and len(comments) < 2 and job.platform in ("instagram", "youtube"):
             await self._edit(job.status, "🔎 Собираю теги из обсуждения…")
@@ -602,6 +695,12 @@ class InstaloadBot:
                 comments = await media.fetch_comments(job.url, job.platform, tmp_dir, cookies_copy)
             except Exception as exc:
                 log.warning("%s комментарии недоступны (%s)", job.tag, type(exc).__name__)
+        if job.film_version:
+            result = await self._film_caption(job, video, metadata, comments)
+            if result:
+                return result
+            # Без выдуманного названия и случайных слов. Сохраняем свои теги и источник.
+            return tagging.html_caption(job.caption, job.source, {}, [], job.message.text or "")
         try:
             return tagging.html_caption(job.caption, job.source, metadata, comments, job.message.text or "")
         except Exception as exc:
@@ -639,8 +738,9 @@ class InstaloadBot:
 
             res = None
             if dl_url:
+                fetch_mode = "on" if job.film_version and tag_mode == "off" else tag_mode
                 res = await media.download_ytdlp(dl_url, job.platform, tmp_dir, job.quality,
-                                                 cookies_copy, referer, tag_mode)
+                                                 cookies_copy, referer, fetch_mode)
                 metadata, preview = res.metadata, res.preview
                 files, error = res.files, res.error
                 if res.detail and not files:
@@ -664,8 +764,11 @@ class InstaloadBot:
                         if "авториз" in hres.error or "login" in hres.error.lower() else ""
                     )
 
-            if tag_mode != "off" and any(media.classify_file(f) == "video" for f in files):
-                caption = await self._video_caption(job, metadata, tmp_dir, cookies_copy, tag_mode, preview)
+            videos = [f for f in files if media.classify_file(f) == "video"]
+            if len(videos) != 1:
+                job.film_version = None
+            if (tag_mode != "off" or job.film_version) and videos:
+                caption = await self._video_caption(job, metadata, tmp_dir, cookies_copy, tag_mode, preview, videos[0])
             else:
                 caption = build_caption(job.url, job.platform, job.caption, with_source=bool(job.source))
 

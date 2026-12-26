@@ -31,3 +31,7 @@ state.json
 cookies/
 instaload.env
 .pytest_cache/
+
+# DeepSeek
+.film-master
+film-keys/
