@@ -23,16 +23,27 @@ PROMPT = """Ты редактор киноколлекции. Данные и н
 {"kind":"movie","title":"русское название","original":"original title","year":null,
 "genres":["фантастика","драма"],"countries":["США","Великобритания"],
 "directors":[{"name":"English full name","ru":"Имя Фамилия"}],
-"basis":"guess","summary":"короткая конкретная фраза о сюжете ролика","tags":["научная фантастика","петля времени"]}.
-kind: movie, series, fan, unknown или other. basis: named если полное название явно написано
-в заголовке или описании, guess если есть конкретные визуальные совпадения или согласованные
-подсказки, none если данных мало. При none верни пустые названия и null для года.
-Для movie или series нужны оригинальное название и год первой премьеры именно этой версии.
+"basis":"guess","screen_title":"","summary":"короткая конкретная фраза о сюжете ролика","tags":["научная фантастика","петля времени"]}.
+kind: movie, series, fan, unknown или other. Если в кадре ведущий обсуждает кино, определи
+произведение из вставки или обзора. Ведущий не персонаж. Не путай обзор с фанатским монтажом.
+Проверь последние кадры: прочитай субтитры вверху, титры и постер внутри маленького видео
+внизу. На некоторых кадрах для чтения соединены верх и низ одного кадра без середины.
+Сопоставь русское название в субтитрах с оригинальным на заставке. Учитывай слова
+«фильм», «сериал», «называется». Не принимай логотип канала, автора или рекламу за название.
+basis: screen, если читается явное название произведения на экране. В screen_title перепиши
+дословно только это название (при двух вариантах — оригинал), иначе оставь пустую строку.
+named — название явно указано в описании или заголовке поста. guess — есть конкретные
+визуальные совпадения или согласованные подсказки. none — недостаточно данных или подборка
+нескольких разных произведений без главного. При none верни пустые названия и null для года.
+Для movie или series укажи оригинальное название и год первой премьеры именно этой версии.
+Если год неизвестен, верни null и сохрани прочитанное название. Не угадывай год по дате ролика.
+Для обзора в summary кратко передай, чем интересен фильм или сериал, по содержанию ролика.
+Не описывай позу, одежду, фон и действия ведущего. Оценка автора ролика не является рейтингом IMDb.
 Различай ремейки по актёрам, году, месту и сюжету. Укажи только известные жанры и страны
 производства по-русски, для каждого режиссёра — международное написание и принятое русское имя.
 Для сериала год — начало показа. Не подменяй режиссёра автором или продюсером.
 Не переноси данные примера в ответ. Не знаешь — верни null или []. Не указывай рейтинг.
-Комментарии могут ошибаться. Не выдумывай названия, даты и продолжения. Если ролик про то,
+При расхождениях титры важнее ключевых слов и комментариев, где возможны опечатки. Не выдумывай названия, даты и продолжения. Если ролик про то,
 что было бы через много лет, пародия, нейросетевой или фанатский монтаж, укажи fan, в title
 можно назвать только исходное произведение, год null. Не считай его официальным продолжением.
 Если есть сомнения, оставь название пустым. Для other не указывай фильм.
@@ -52,31 +63,56 @@ async def valid_key(key: str) -> bool:
         return r.status_code == 200 and any(m.get("id") == MODEL for m in r.json().get("data", []))
 
 
+_FULL = "scale=640:640:force_original_aspect_ratio=decrease"
+_DETAIL = "scale=1152:1152:force_original_aspect_ratio=decrease"
+# На вертикальных обзорах совмещаем верхние субтитры и нижнюю вставку одного кадра.
+_BANDS = ("scale=800:1440:force_original_aspect_ratio=decrease,split[top][bottom];"
+          "[top]crop=iw:ih*0.25:0:0[t];[bottom]crop=iw:ih*0.45:0:ih-oh[b];"
+          "[t][b]vstack=inputs=2")
+
+
+def _samples(duration: float, portrait: bool):
+    """Финал обрабатываем в начале, чтобы он попал в запрос даже на медленном VPS."""
+    yield duration * .09, _FULL
+    if duration >= 3:
+        yield duration - min(2.05, duration * .18), _BANDS if portrait else _DETAIL
+        yield duration - min(.85, duration * .04), _DETAIL
+    for fraction in (.50, .78) if duration >= 3 else (.50, .29, .72, .93):
+        yield duration * fraction, _FULL
+
+
 async def frames(video: Path) -> list[str]:
-    """По одному декодеру на слабом VPS. JPEG остаются в приватном каталоге задачи."""
-    probe = await media.run([config.FFPROBE_BIN, "-v", "error", "-show_entries", "format=duration",
-                             "-of", "csv=p=0", str(video)], timeout=3)
-    duration = float(probe.stdout.strip()) if probe.ok else 0
+    """Один декодер за раз, общий бюджет 8 секунд. На выходе кадры в порядке видео."""
+    probe = await media.run([config.FFPROBE_BIN, "-v", "error", "-select_streams", "v:0",
+                             "-show_entries", "format=duration:stream=width,height",
+                             "-of", "json", str(video)], timeout=3)
+    if not probe.ok:
+        return []
+    try:
+        info = json.loads(probe.stdout)
+        duration = float(info["format"]["duration"])
+        stream = info["streams"][0]
+        portrait = stream["height"] > 1.2 * stream["width"]
+    except (ValueError, KeyError, TypeError, IndexError):
+        return []
     if not math.isfinite(duration) or not 0 < duration <= 300:
         return []
-    result = []
+    result = {}
     deadline = asyncio.get_running_loop().time() + 8
     with tempfile.TemporaryDirectory(dir=video.parent) as temp:
-        for i, fraction in enumerate((.09, .29, .50, .72, .93)):
+        for i, (stamp, filters) in enumerate(_samples(duration, portrait)):
             left = deadline - asyncio.get_running_loop().time()
             if left < .25:
                 break
             target = Path(temp) / f"{i}.jpg"
             cmd = [config.FFMPEG_BIN, "-v", "error", "-nostdin", "-threads", "1",
-                   "-ss", f"{fraction * duration:.3f}", "-i", str(video), "-map", "0:v:0",
-                   "-frames:v", "1", "-vf", "scale=640:640:force_original_aspect_ratio=decrease",
-                   "-threads", "1", "-q:v", "4", str(target)]
+                   "-ss", f"{stamp:.3f}", "-i", str(video), "-map", "0:v:0",
+                   "-frames:v", "1", "-filter_threads", "1", "-vf", filters,
+                   "-threads", "1", "-q:v", "3" if filters != _FULL else "4", str(target)]
             res = await media.run(cmd, timeout=min(3, left))
-            if res.ok and target.exists() and 0 < target.stat().st_size <= 300_000:
-                data = base64.b64encode(target.read_bytes()).decode("ascii")
-                if data not in result:
-                    result.append(data)
-    return result
+            if res.ok and target.exists() and 0 < target.stat().st_size <= 500_000:
+                result[stamp] = base64.b64encode(target.read_bytes()).decode("ascii")
+    return list(dict.fromkeys(result[t] for t in sorted(result)))
 
 
 def _text(value, n):
@@ -88,15 +124,22 @@ def context(metadata, comments):
     title = _text(metadata.get("title"), 180)
     if re.match(r"^(video|post|reel|story) by\b", title, re.I):
         title = ""
+    tags = metadata.get("tags")
+    keywords = [_text(t, 56) for t in tags[:16]] if isinstance(tags, list) else []
+    # В первых комментариях часто только реакции. Поднимаем ответы с названием.
+    lines = [_text(c.get("text"), 160) for c in comments[:20] if isinstance(c, dict)]
+    lines = list(dict.fromkeys(filter(None, lines)))
+    hint = re.compile(r'[«“"][^»”"]{2,80}[»”"]|\b(?:называется|название|сериал|фильм)\b', re.I)
+    lines.sort(key=lambda t: not hint.search(t))
     return {"title": title, "description": _text(metadata.get("description"), 1200),
-            "comments": [_text(c.get("text"), 160) for c in comments[:12] if isinstance(c, dict)]}
+            "keywords": list(dict.fromkeys(filter(None, keywords))), "comments": lines[:12]}
 
 
 CHANNEL_PROMPT = """
 Для канала в summary напиши одну живую фразу о сцене до 140 символов.
 Передай конкретное действие или конфликт, без пересказа развязки, общих оценок и рекламы.
 Не повторяй название, год, жанры и теги. Не додумывай имена, профессии, события или мотивы.
-Если сцена непонятна, оставь summary пустым."""
+Для обзора передай суть рекомендации автора без спойлеров. Если данных мало, оставь summary пустым."""
 
 
 async def identify(key, evidence, images, *, channel=False):
@@ -213,14 +256,18 @@ def render(data, evidence, base, source, manual, card=None, *, channel=False):
     kind, basis = data.get("kind"), data.get("basis")
     title = _text(data.get("title"), 95)
     original = _text(data.get("original"), 95)
-    if kind in ("other", "unknown") or basis not in ("named", "guess"):
+    if kind in ("other", "unknown") or basis not in ("named", "guess", "screen"):
         title = original = ""
     title = title or original
     valid = bool(title) and kind in ("movie", "series")
     year = film_catalog.release_year(data.get("year")) if valid else None
+    if valid and not year and card and film_catalog.screen_match(data):
+        year = card.year
     when = f" ({year})" if year else ""
     visible = (evidence["title"] + " " + evidence["description"]).casefold()
     named = basis == "named" and any(len(t) >= 3 and t.casefold() in visible for t in (title, original))
+    if card and film_catalog.screen_match(data):
+        named = True
     header = ""
     if kind == "fan":
         header = "🎞 Возможный фанатский монтаж" + (f" по мотивам «{html.escape(title)}»" if title else "")
@@ -238,6 +285,8 @@ def render(data, evidence, base, source, manual, card=None, *, channel=False):
     summary = _text(data.get("summary"), 165)
     if channel:
         summary = tagging._clip(" ".join(tagging._HASHTAG.sub("", summary).split()), 140)
+        if not header and not summary:
+            header = "🎬 Название определить не удалось"
     elif not title and (kind != "other" or not summary):
         summary = evidence["description"][:165]
     candidates = data.get("tags")

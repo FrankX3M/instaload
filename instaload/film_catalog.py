@@ -25,6 +25,7 @@ class Card:
     genres: tuple[str, ...]
     countries: tuple[str, ...]
     directors: tuple[str, ...]
+    year: int | None = None
 
 
 _cache: dict[tuple, tuple[float, Card]] = {}
@@ -42,6 +43,19 @@ def normalize(s):
     return "".join(c for c in unicodedata.normalize("NFKC", s).casefold() if c.isalnum())
 
 
+def screen_match(data):
+    """Транскрипция титра совпадает с одним из названий. Это ещё не проверка каталога."""
+    title = normalize(data.get("screen_title"))
+    return (data.get("basis") == "screen" and len(title) >= 3
+            and title in {normalize(data.get("title")), normalize(data.get("original"))})
+
+
+def _year(record):
+    raw = record.get("startYear") or record.get("year") or record.get("releaseInfo") or ""
+    found = re.match(r"^([0-9]{4})(?:$|[-–— ])", str(raw))
+    return release_year(found[1]) if found else None
+
+
 def _match(record, target):
     name, year, kind = target
     if not isinstance(record, dict):
@@ -52,8 +66,7 @@ def _match(record, target):
     names = (record.get("name"), record.get("primaryTitle"), record.get("originalTitle"))
     if name not in map(normalize, names):
         return ""
-    date = str(record.get("startYear") or record.get("year") or record.get("releaseInfo") or "")
-    if not re.match(rf"^{year}(?:$|[-–— ])", date):
+    if year is not None and _year(record) != year:
         return ""
     types = ("movie", "tvmovie") if kind == "movie" else ("series", "tvseries", "tvminiseries")
     if normalize(record.get("type")) not in types:
@@ -85,7 +98,8 @@ def _card(ident, record):
     return Card(ident, f"{score:.1f}" if 1 <= score <= 10 else "",
                 _values(record.get("genres") or record.get("genre"), "name"),
                 _values(record.get("originCountries") or record.get("country"), "name", "code"),
-                _values(record.get("directors") or record.get("director"), "displayName", "primaryName", "name"))
+                _values(record.get("directors") or record.get("director"), "displayName", "primaryName", "name"),
+                _year(record))
 
 
 async def _get(client, url, **kwargs):
@@ -119,7 +133,7 @@ async def _search(client, provider, query, target):
         return None
     ident, row = next(iter(matches.items()))
     card = _card(ident, row)
-    if card.rating and card.genres and card.countries and card.directors:
+    if card.year and card.rating and card.genres and card.countries and card.directors:
         return card
     try:
         if provider == CINEMETA:
@@ -128,6 +142,8 @@ async def _search(client, provider, query, target):
             detail = await _get(client, provider + "/titles/" + ident)
             detail = detail.get("title", detail)
         if _match(detail, target) == ident:
+            if card.year and _year(detail) and card.year != _year(detail):
+                raise Ambiguous
             card = _card(ident, {**row, **{k: v for k, v in detail.items() if v}})
     except (httpx.HTTPError, ValueError):
         pass
@@ -140,20 +156,23 @@ class Ambiguous(Exception):
 
 async def lookup(data) -> Card | None:
     kind, year = data.get("kind"), release_year(data.get("year"))
-    if (kind not in ("movie", "series") or data.get("basis") not in ("guess", "named")
-            or not year):
+    if (kind not in ("movie", "series") or data.get("basis") not in ("guess", "named", "screen")
+            or (not year and not screen_match(data))):
         return None
     query = data.get("original") or data.get("title")
     if (not isinstance(query, str) or not normalize(query) or len(query) > 120
             or re.search(r"(?i)://|@|sk-[a-z0-9_-]{10,}|[\x00-\x1f]", query)):
         return None
     query = query.strip()
+    if not year and normalize(query) != normalize(data.get("screen_title")):
+        return None
     target = normalize(query), year, kind
     cached = _cache.get(target)
     if cached and time.monotonic() < cached[0]:
         return cached[1]
 
     best = None
+    confirmed = 0
     async with httpx.AsyncClient(timeout=2.5, trust_env=False) as client:
         for host in (CINEMETA, IMDBAPI):
             try:
@@ -165,11 +184,17 @@ async def lookup(data) -> Card | None:
                 continue
             if not card:
                 continue
-            if best and card.id != best.id:
+            if best and (card.id != best.id or card.year != best.year):
                 return None
-            best = card
-            if card.rating:
+            if card.year:
+                confirmed += 1
+            if not best or not best.rating:
+                best = card
+            if year and card.rating:
                 break
+    # Для прочитанного титра без года требуем один и тот же ID и год из двух каталогов.
+    if not year and confirmed != 2:
+        return None
     if best and best.rating:
         if len(_cache) >= 256:
             _cache.pop(next(iter(_cache)))

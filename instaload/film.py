@@ -35,6 +35,7 @@ class Profile:
     date: str = field(default_factory=day)
     used: int = 0
     last: str = "ещё нет запросов"
+    comments: bool = False
 
     def matches(self, uid: int | None, channel: bool) -> bool:
         if channel:
@@ -134,10 +135,11 @@ class Profiles:
         uid = message.from_user.id
         self.cancel(uid)
         if (len(args) not in (1, 2) or not re.fullmatch(r"-[1-9]\d{0,18}|@[a-zA-Z0-9_]{4,32}", args[0])
-                or (len(args) == 2 and args[1] not in ("me", "all", "off", "status"))):
+                or (len(args) == 2 and args[1] not in ("me", "all", "off", "status", "comments", "no_comments"))):
             await message.reply_text(
                 "🎬 В группе отправь /film и выбери режим. Для канала отправь мне /film @имя_канала "
                 "или /film -1001234567890. Проверь права администратора у себя и бота.\n"
+                "/film ID comments или /film ID no_comments — включить или отключить комментарии канала\n"
                 "/film ID status — состояние\n/film ID off — удалить ключ\n/cancel — отменить ввод")
             return
         target = int(args[0]) if args[0].startswith("-") else args[0]
@@ -159,9 +161,21 @@ class Profiles:
             await message.reply_text("Нужны права администратора этого чата.")
             return
         p = self.read(chat)
+        if action in ("comments", "no_comments"):
+            if not p or dest.type != ChatType.CHANNEL or p.scope != "channel" or p.owner != uid:
+                await message.reply_text("Эту настройку меняет владелец ключа в подключённом канале.")
+                return
+            p.comments = action == "comments"
+            self.write(p)
+            note = ("Комментарии включены. В DeepSeek уйдут до 12 фрагментов из Instagram и YouTube."
+                    if p.comments else "Комментарии для распознавания в канале отключены.")
+            await message.reply_text(f"{dest.title} ({chat}) · {note}")
+            return
         if action == "status":
-            await message.reply_text(f"{dest.title} ({chat}) · {status(p)}" +
-                                     (f"\nПоследняя проверка · {p.last}" if p else ""))
+            details = f"\nПоследняя проверка · {p.last}" if p else ""
+            if p and p.scope == "channel":
+                details += "\nКомментарии · " + ("вкл" if p.comments else "выкл")
+            await message.reply_text(f"{dest.title} ({chat}) · {status(p)}" + details)
             return
         if action == "off":
             self.revoke(chat)
@@ -177,7 +191,7 @@ class Profiles:
         await message.reply_text(
             f"🎬 {dest.title} ({chat}) · {SCOPES[scope]}\n"
             f"На ваш ключ спишется стоимость до {LIMIT} запросов в сутки. "
-            "DeepSeek получит до 5 кадров, текст публикации и при /tags comments — фрагменты обсуждения. "
+            "DeepSeek получит до 5 кадров, текст, теги и при включении комментариев — фрагменты обсуждения. "
             "Для сверки рейтинга бот отправит название в Cinemeta и при необходимости в IMDbAPI.dev. "
             "Установится режим для этого чата. Владелец сервера может получить доступ к ключу.\n\n"
             "В течение 5 минут пришлите отдельным сообщением только ключ DeepSeek (sk-…). "
@@ -223,7 +237,8 @@ class Profiles:
                 or (p.version if p else None) != expected or (p and p.owner != uid)):
             await tell("Настройка изменилась или истекла. Начните заново через /film.")
             return
-        self.write(Profile(chat, uid, scope, key, used=p.usage() if p else 0))
+        self.write(Profile(chat, uid, scope, key, used=p.usage() if p else 0,
+                           comments=bool(p and p.comments and scope == "channel")))
         self.cancel(uid)
         await tell(f"✅ Фильм включён для {chat} · {SCOPES[scope]}\n"
                    f"/film {chat} status — проверить\n/film {chat} off — отключить и удалить ключ")

@@ -661,8 +661,11 @@ class InstaloadBot:
 
         try:
             profile = self.films.read(job.chat_id)
-            if (not profile or profile.version != job.film_version or profile.usage() >= film.LIMIT
+            if (not profile or profile.version != job.film_version
                     or not profile.matches(job.user_id, job.message.chat.type == ChatType.CHANNEL)):
+                return None
+            if profile.usage() >= film.LIMIT:
+                note("исчерпан суточный лимит распознавания")
                 return None
             await self._edit(job.status, "🎬 Фильм · проверяю кадры…")
             images = await film_ai.frames(video)
@@ -673,10 +676,13 @@ class InstaloadBot:
             if member.status not in film.ADMIN:
                 note("у владельца ключа нет прав администратора")
                 return None
-            evidence = film_ai.context(metadata, comments)
             current = self.films.reserve(job.chat_id, job.film_version)
             if not current:
                 return None
+            # Владелец мог отключить комментарии, пока шла загрузка и извлечение кадров.
+            if job.film_post and not current.comments:
+                comments = []
+            evidence = film_ai.context(metadata, comments)
             request = film_ai.identify(current.key, evidence, images, channel=job.film_post)
             data = await asyncio.wait_for(request, timeout=19)
             card = None
@@ -687,6 +693,11 @@ class InstaloadBot:
             caption = film_ai.render(data, evidence, job.caption, job.source, job.message.text or "", card,
                                      channel=job.film_post)
             result = "готово · IMDb " + card.rating if card and card.rating else "готово · без оценки IMDb"
+            if data.get("kind") in ("unknown", "other") or data.get("basis") == "none":
+                result = "название не определено"
+            elif film_catalog.screen_match(data):
+                result = "титры · " + result
+            result += f" · кадров {len(images)}, комментариев {len(evidence['comments'])}"
             if self.films.note(job.chat_id, job.film_version, result):
                 return caption
         except Exception as exc:
@@ -704,7 +715,8 @@ class InstaloadBot:
         if mode == "comments" and len(comments) < 2 and job.platform in ("instagram", "youtube"):
             await self._edit(job.status, "🔎 Собираю теги из обсуждения…")
             try:
-                comments = await media.fetch_comments(job.url, job.platform, tmp_dir, cookies_copy)
+                fetched = await media.fetch_comments(job.url, job.platform, tmp_dir, cookies_copy)
+                comments = (comments + fetched)[:20] if job.film_version else fetched
             except Exception as exc:
                 log.warning("%s комментарии недоступны (%s)", job.tag, type(exc).__name__)
         if job.film_version:
@@ -712,7 +724,8 @@ class InstaloadBot:
             if result:
                 return result
             # Без выдуманного названия и случайных слов. Сохраняем свои теги и источник.
-            return tagging.html_caption(job.caption, job.source, {}, [], job.message.text or "")
+            base = "🎬 Название определить не удалось" if job.film_post else job.caption
+            return tagging.html_caption(base, job.source, {}, [], job.message.text or "")
         try:
             return tagging.html_caption(job.caption, job.source, metadata, comments, job.message.text or "")
         except Exception as exc:
@@ -737,6 +750,15 @@ class InstaloadBot:
                 os.chmod(cookies_copy, 0o600)
 
             tag_mode = self.state.tag_modes.get(job.chat_id, "off")
+            film_mode = tag_mode
+            if job.film_post:
+                film_mode = "off"
+                try:
+                    profile = self.films.read(job.chat_id)
+                    if profile and profile.version == job.film_version and profile.comments:
+                        film_mode = "comments"
+                except Exception as exc:
+                    log.warning("%s film comments: %s", job.tag, type(exc).__name__)
             metadata, preview = {}, []
             files: list[Path] = []
             error = ""
@@ -750,7 +772,7 @@ class InstaloadBot:
 
             res = None
             if dl_url:
-                fetch_mode = "on" if job.film_version and tag_mode == "off" else tag_mode
+                fetch_mode = "on" if job.film_version and film_mode == "off" else film_mode
                 res = await media.download_ytdlp(dl_url, job.platform, tmp_dir, job.quality,
                                                  cookies_copy, referer, fetch_mode)
                 metadata, preview = res.metadata, res.preview
@@ -780,6 +802,7 @@ class InstaloadBot:
             if len(videos) != 1:
                 job.film_version = None
             if job.film_post:
+                tag_mode = film_mode
                 job.caption = None
                 job.source = film_ai.channel_footer(job.source, getattr(job.message.chat, "username", None))
             if (tag_mode != "off" or job.film_version) and videos:
