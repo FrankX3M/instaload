@@ -124,3 +124,46 @@ def test_genre_without_year_and_year_as_string():
     result = film_ai.render(data, EVIDENCE, "", None, "")
     assert "#год_" not in result and "#драма" in result
     assert "#год_2014" in film_ai.render(dict(data, year="2014"), EVIDENCE, "", None, "")
+
+
+def test_channel_series_layout():
+    data = dict(kind="series", basis="named", title="Сестра Джеки", original="Nurse Jackie",
+                year=2009, tags=["медицинская драма", "больница", "Джеки Пейтон"],
+                summary="Коллеги спорят о диагнозе. #реклама")
+    card = catalog.Card("tt1234567", "7.9", ("Comedy", "Drama"), ("USA",), ("Режиссёр",))
+    source = '<a href="https://example.com/">Источник</a>'
+    footer = film_ai.channel_footer(source, "film_example")
+    result = film_ai.render(data, {"title": "Сестра Джеки", "description": ""}, "Скачано через бота",
+                            footer, "#драма #моё", card, channel=True)
+    assert result == (
+        '📺 <b>Сестра Джеки (2009)</b>\n<i>Nurse Jackie</i> · Сериал\n\n'
+        '⭐ <a href="https://www.imdb.com/title/tt1234567/">IMDb</a> <b>7.9</b>  ·  США\n'
+        '🎭 Комедия, драма\n🎥 Режиссёр\n\n'
+        'Коллеги спорят о диагнозе.\n\n'
+        '#год_2009 #комедия #драма #моё #сестра_джеки\n\n'
+        + source + '  ·  🍿 <a href="https://t.me/film_example">Подписаться</a>'
+    )
+
+
+def test_channel_missing_data_and_private_link():
+    data = dict(FILM, basis="guess", original="", summary="Тест <&>", year=None)
+    caption = film_ai.render(data, EVIDENCE, "", None, "", channel=True)
+    assert "Вероятно" in caption and "по версии ИИ" in caption and " · Фильм" not in caption
+    assert "Тест &lt;&amp;&gt;" in caption and "#год_" not in caption
+    assert "IMDb" not in caption and "#космос" not in caption
+    for username in (None, "", 'bad">', "spoof/name"):
+        assert film_ai.channel_footer("source", username) == "source"
+        assert film_ai.channel_footer(None, username) is None
+    assert film_ai.channel_footer(None, "test_channel").startswith("🍿")
+
+
+def test_channel_limit_and_complete_links():
+    source = '<a href="https://example.org/">Источник</a>'
+    footer = film_ai.channel_footer(source, "test_channel")
+    data = dict(FILM, summary="😀 &" * 100, countries=["🇺🇸" * 18] * 4,
+                directors=[dict(ru="&" * 64)], tags=["лишнее"])
+    caption = film_ai.render(data, EVIDENCE, "", footer, "#потом", channel=True)
+    assert len(caption.encode("utf-16-le")) <= 2048
+    assert caption.endswith(footer) and "#год_2014 #фантастика" in caption
+    assert "#потом" in caption and "#лишнее" not in caption
+    assert caption.startswith("🎬 <b>Интерстеллар (2014)</b>\n<i>Interstellar</i> · Фильм")

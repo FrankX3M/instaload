@@ -72,6 +72,10 @@ class Job:
     film_version: str | None = None
 
     @property
+    def film_post(self) -> bool:
+        return bool(self.film_version) and self.message.chat.type == ChatType.CHANNEL
+
+    @property
     def tag(self) -> str:
         return f"[{self.id} chat={self.chat_id} user={self.user_id}]"
 
@@ -673,13 +677,15 @@ class InstaloadBot:
             current = self.films.reserve(job.chat_id, job.film_version)
             if not current:
                 return None
-            data = await asyncio.wait_for(film_ai.identify(current.key, evidence, images), timeout=19)
+            request = film_ai.identify(current.key, evidence, images, channel=job.film_post)
+            data = await asyncio.wait_for(request, timeout=19)
             card = None
             try:
                 card = await asyncio.wait_for(film_catalog.lookup(data), timeout=6.5)
             except Exception as exc:
                 log.info("%s пропускаю каталог: %s", job.tag, type(exc).__name__)
-            caption = film_ai.render(data, evidence, job.caption, job.source, job.message.text or "", card)
+            caption = film_ai.render(data, evidence, job.caption, job.source, job.message.text or "", card,
+                                     channel=job.film_post)
             result = "готово · IMDb " + card.rating if card and card.rating else "готово · без оценки IMDb"
             if self.films.note(job.chat_id, job.film_version, result):
                 return caption
@@ -773,6 +779,9 @@ class InstaloadBot:
             videos = [f for f in files if media.classify_file(f) == "video"]
             if len(videos) != 1:
                 job.film_version = None
+            if job.film_post:
+                job.caption = None
+                job.source = film_ai.channel_footer(job.source, getattr(job.message.chat, "username", None))
             if (tag_mode != "off" or job.film_version) and videos:
                 caption = await self._video_caption(job, metadata, tmp_dir, cookies_copy, tag_mode, preview, videos[0])
             else:
@@ -814,7 +823,8 @@ class InstaloadBot:
             await self._edit(job.status, f"📤 Отправляю видео по частям ({n})…" if is_parts
                              else f"📤 Отправляю альбом ({n} файлов)…" if n > 1 else "📤 Отправляю…")
 
-            await sender.send_files(job.message, files, caption, job.source, parts=is_parts)
+            await sender.send_files(job.message, files, caption, job.source, parts=is_parts,
+                                    standalone=job.film_post)
 
             with contextlib.suppress(TelegramError):
                 await job.status.delete()

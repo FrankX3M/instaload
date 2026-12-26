@@ -92,13 +92,21 @@ def context(metadata, comments):
             "comments": [_text(c.get("text"), 160) for c in comments[:12] if isinstance(c, dict)]}
 
 
-async def identify(key, evidence, images):
+CHANNEL_PROMPT = """
+Для канала в summary напиши одну живую фразу о сцене до 140 символов.
+Передай конкретное действие или конфликт, без пересказа развязки, общих оценок и рекламы.
+Не повторяй название, год, жанры и теги. Не додумывай имена, профессии, события или мотивы.
+Если сцена непонятна, оставь summary пустым."""
+
+
+async def identify(key, evidence, images, *, channel=False):
     content = [{"type": "text", "text": json.dumps(evidence, ensure_ascii=False)}]
     for data in images:
         content.append({"type": "image_url", "image_url": {"url": "data:image/jpeg;base64," + data}})
+    prompt = PROMPT + CHANNEL_PROMPT if channel else PROMPT
     body = {"model": MODEL, "thinking": {"type": "disabled"}, "temperature": 0.1,
             "max_tokens": 760, "response_format": {"type": "json_object"},
-            "messages": [{"role": "system", "content": PROMPT}, {"role": "user", "content": content}]}
+            "messages": [{"role": "system", "content": prompt}, {"role": "user", "content": content}]}
     async with httpx.AsyncClient(timeout=16, trust_env=False) as client:
         resp = await client.post(API + "/chat/completions", headers=_headers(key), json=body)
         resp.raise_for_status()
@@ -147,7 +155,16 @@ def _genres(values):
     return result[:8]
 
 
-def _facts(data, card):
+def channel_footer(source: str | None, username: str | None) -> str | None:
+    """Берём публичный адрес из самого чата. Приглашения в закрытые каналы не создаём."""
+    if not username or not re.fullmatch(r"[a-zA-Z0-9_]{1,32}", username):
+        return source
+    follow = f'🍿 <a href="https://t.me/{username}">Подписаться</a>'
+    footer = "  ·  ".join(filter(None, (source, follow)))
+    return footer if tagging._units(footer) <= CAPTION_LIMIT - 128 else source
+
+
+def _facts(data, card, *, channel=False):
     def fallback(key):
         value = data.get(key)
         return value[:6] if isinstance(value, list) else []
@@ -166,22 +183,33 @@ def _facts(data, card):
         directors = [names.get(film_catalog.normalize(d), _text(d, 64)) for d in card.directors]
     else:
         directors = list(names.values())
-    lines = []
+
+    def text(items):
+        return html.escape(tagging._clip(", ".join(dict.fromkeys(filter(None, items))), 125))
+
+    imdb = ""
     if card and film_catalog.IMDB_ID.fullmatch(card.id):
         link = f'<a href="https://www.imdb.com/title/{card.id}/">IMDb</a>'
-        lines.append(f"⭐ {link}: {card.rating or '—'}")
-    for icon, items in (("🎭", genres), ("🌍", places), ("🎥", directors)):
-        value = ", ".join(dict.fromkeys(filter(None, items)))
-        if value:
-            if icon == "🎭":
-                value = value[:1].upper() + value[1:]
-            lines.append(icon + " " + html.escape(tagging._clip(value, 125)))
+        if channel:
+            imdb = f"⭐ {link} <b>{card.rating}</b>" if card.rating else link
+        else:
+            imdb = f"⭐ {link}: {card.rating or '—'}"
+    country = text(places)
+    genre = text(genres)
+    genre = "🎭 " + genre[:1].upper() + genre[1:] if genre else ""
+    if channel:
+        lines = ["  ·  ".join(filter(None, (imdb, country))), genre]
+    else:
+        lines = [imdb, genre, "🌍 " + country if country else ""]
+    lines = [line for line in lines if line]
+    if director := text(directors):
+        lines.append("🎥 " + director)
     if not card and lines:
         lines.insert(0, "<i>Сведения по версии ИИ</i>")
     return lines, genres
 
 
-def render(data, evidence, base, source, manual, card=None):
+def render(data, evidence, base, source, manual, card=None, *, channel=False):
     kind, basis = data.get("kind"), data.get("basis")
     title = _text(data.get("title"), 95)
     original = _text(data.get("original"), 95)
@@ -199,15 +227,26 @@ def render(data, evidence, base, source, manual, card=None):
     elif title:
         label = "📺" if kind == "series" else "🎬"
         header = label + (" " if named else " Вероятно, ") + "<b>" + html.escape(title + when) + "</b>"
-        if original and original.casefold() != title.casefold():
-            header += "\n" + html.escape(original)
+        subtitle = html.escape(original) if original.casefold() != title.casefold() else ""
+        if channel:
+            medium = "Сериал" if kind == "series" else "Фильм"
+            subtitle = " · ".join(filter(None, (f"<i>{subtitle}</i>" if subtitle else "", medium)))
+        if subtitle:
+            header += "\n" + subtitle
 
-    facts, genres = _facts(data, card) if valid else ([], [])
+    facts, genres = _facts(data, card, channel=channel) if valid else ([], [])
     summary = _text(data.get("summary"), 165)
-    if not title and (kind != "other" or not summary):
+    if channel:
+        summary = tagging._clip(" ".join(tagging._HASHTAG.sub("", summary).split()), 140)
+    elif not title and (kind != "other" or not summary):
         summary = evidence["description"][:165]
     candidates = data.get("tags")
     candidates = candidates[:8] if isinstance(candidates, list) else []
+    if channel:
+        # Когда отдельный список жанров пуст, допускаем только знакомые жанровые теги.
+        if valid and not genres:
+            genres = [g for g in _genres(candidates) if g in GENRES.values()][:3]
+        candidates = []
     own = tagging._HASHTAG.findall(tagging._clean(manual))[:4]
     tags, terms = [], []
 
@@ -245,6 +284,11 @@ def render(data, evidence, base, source, manual, card=None):
         core = [header, "\n".join(facts), " ".join(tags), source]
         return CAPTION_LIMIT - sum(tagging._units(b) + 2 for b in core if b) + 2
 
+    # Не разрываем заголовок или ссылку даже при длинном URL и экранированном HTML.
+    if channel and tagging._units(header) + tagging._units(source or "") + 2 > CAPTION_LIMIT:
+        header = header.split("\n", 1)[0]
+        if tagging._units(header) + tagging._units(source or "") + 2 > CAPTION_LIMIT:
+            return source
     while remaining() < 0 and len(tags) > required:
         tags.pop()
     while remaining() < 0 and facts:
@@ -266,6 +310,6 @@ def render(data, evidence, base, source, manual, card=None):
         room -= tagging._units(escaped) + 2
         return escaped
 
-    blocks = [fit(base), header, "\n".join(facts), fit(summary), fit(" · ".join(terms[:3])),
+    blocks = [fit(base) if not channel else "", header, "\n".join(facts), fit(summary), fit(" · ".join(terms[:3])),
               " ".join(tags), source]
     return "\n\n".join(filter(None, blocks)) or None

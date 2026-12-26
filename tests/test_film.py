@@ -141,6 +141,7 @@ def test_api_request(monkeypatch):
 @pytest.mark.parametrize("scope,uid,typ,case,expected", [
     ("me", 7, "supergroup", "ok", True), ("me", 8, "supergroup", "ok", False),
     ("all", 8, "supergroup", "ok", True), ("channel", None, "channel", "ok", True),
+    ("channel", None, "channel", "timeout", True),
     ("me", 7, "supergroup", "off", False), ("all", 7, "supergroup", "demote", False),
     ("me", 7, "supergroup", "timeout", True), ("me", 7, "supergroup", "rotate", False),
 ])
@@ -149,6 +150,7 @@ def test_worker(tmp_path, monkeypatch, scope, uid, typ, case, expected):
     monkeypatch.setattr(config, "SOURCE_LINK", True)
     b = InstaloadBot.__new__(InstaloadBot)
     b.state = State(tmp_path / "state.json")
+    b.state.set_caption("Скачано через бота")
     b.app = NS(bot=client(typ, "left" if case == "demote" else "administrator"))
     b.films.write(film.Profile(-123, 7, scope, KEY))
     b.pending, b.active, b.queue = {}, {}, asyncio.Queue()
@@ -164,6 +166,7 @@ def test_worker(tmp_path, monkeypatch, scope, uid, typ, case, expected):
     monkeypatch.setattr(film_ai, "identify", ai)
     url = "https://instagram.com/reel/123/"
     m = msg(uid, -123, typ, url + " #мои")
+    m.chat.username = "test_channel"
     run(b.enqueue(m, "instagram", url, uid, False))
     job = b.queue.get_nowait()
     assert KEY not in repr(job)
@@ -179,6 +182,14 @@ def test_worker(tmp_path, monkeypatch, scope, uid, typ, case, expected):
     caption = m.reply_video.await_args.kwargs["caption"]
     assert ("#детектив" in caption) == (expected and case == "ok")
     assert "Источник" in caption and KEY not in caption
+    if typ == "channel":
+        assert m.reply_video.await_args.kwargs["do_quote"] is False
+        assert "Скачано через" not in caption and "#мои" in caption
+        assert 'href="https://t.me/test_channel">Подписаться</a>' in caption
+    else:
+        assert m.reply_video.await_args.kwargs.get("do_quote") is None
+        assert "Скачано через" in caption and "Подписаться" not in caption
+    assert b.state.caption == "Скачано через бота"
 
 
 def test_off_during_verification(tmp_path, monkeypatch):
