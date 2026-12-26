@@ -193,7 +193,7 @@ def build_ytdlp_cmd(url: str, platform: str, tmp_dir: Path, quality: str,
         # Иногда в самом посте уже есть комментарии. Не запрашиваем их повторно.
         if tag_mode == "comments":
             cmd += ["--print", "after_move:" + _PREVIEW + _COMMENT_TEMPLATE]
-        cmd += ["--format", "b[ext=mp4]/b", "--yes-playlist"]
+        cmd += ["--format", "b[ext=mp4]/b/bv[ext=mp4]+ba[ext=m4a]", "--yes-playlist"]
     elif platform == "tiktok":
         cmd += ["--format", "b[ext=mp4]/b", "--no-playlist"]
     elif platform == "youtube":
@@ -241,6 +241,28 @@ _YTDLP_HINTS: list[tuple[re.Pattern[str], str]] = [
 ]
 
 
+def ig_problem(detail: str) -> str:
+    """Короткая причина без содержимого cookies, подписанных ссылок и вывода процессов."""
+    detail = re.sub(r"https?://\S+", "", detail, flags=re.I)
+    if re.search(r"rate.limit reached or login required", detail, re.I) and not re.search(r"\b429\b", detail):
+        return "доступ не подтверждён"
+    for pattern, reason in (
+        (r"\b429\b|too many requests|please wait|rate.limit", "лимит запросов Instagram"),
+        (r"checkpoint|challenge.required|login|авториз|сесси|sign in|registered users|\b401\b", "требуется вход в Instagram"),
+        (r"\b403\b|forbidden", "отказ в доступе (403)"),
+        (r"\b404\b|not found|does not exist|not available|private post", "пост недоступен"),
+        (r"timeout|timed out|не уложился", "истекло время ожидания"),
+        (r"larger than|max.filesize|лимит размера", "превышен лимит размера"),
+        (r"requested format|no video formats|нет ссылки на видео", "нет доступного формата видео"),
+        (r"не вернул MP4|неполное видео", "повреждённый или неполный MP4"),
+        (r"name resolution|resolve host|connection|network is unreachable", "ошибка сети"),
+        (r"не установлен|не найден исполняемый", "не установлен загрузчик"),
+    ):
+        if re.search(pattern, detail, re.I):
+            return reason
+    return "нет файла"
+
+
 def explain_ytdlp_error(stderr: str) -> str:
     for pattern, hint in _YTDLP_HINTS:
         if pattern.search(stderr):
@@ -278,7 +300,7 @@ async def download_ytdlp(url: str, platform: str, tmp_dir: Path, quality: str,
         p = Path(line.strip())
         if p.is_file() and classify_file(p) != "unknown" and p.stat().st_size > 0:
             files.append(p)
-    if not files:
+    if not files and (res.ok or platform != "instagram"):
         # запасной вариант (например, карусель, где один элемент упал, а остальные скачались):
         # берём только новые медиафайлы каталога; копия cookies не медиа и отфильтруется
         files = [p for p in collect_media_files(tmp_dir) if p.name not in before]
@@ -334,7 +356,7 @@ class HelperResult:
     username: str | None = None
     files: list[Path] = field(default_factory=list)
     error: str = ""
-    skipped: bool = False   # пост — обычное видео, instaloader не нужен
+    skipped: bool = False
     description: str = ""
 
 
@@ -369,12 +391,15 @@ async def download_instaloader(url: str, tmp_dir: Path, cookies_file: Path | Non
     shortcode = shortcode_from_url(url)
     if not shortcode:
         return HelperResult(ok=False, error="не удалось извлечь shortcode")
-    args = ["--shortcode", shortcode, "--out", str(tmp_dir)]
+    # Не подхватываем миниатюры и обрывки файлов после неудачи yt-dlp.
+    dest = tmp_dir / "instaloader"
+    dest.mkdir(mode=0o700, exist_ok=True)
+    args = ["--shortcode", shortcode, "--out", str(dest), "--max-mb", str(config.MAX_DOWNLOAD_MB)]
     if cookies_file:
         args += ["--cookies", str(cookies_file)]
     if username:
         args += ["--username", username]
-    return await _run_helper(args, timeout=config.DOWNLOAD_TIMEOUT_SEC, cwd=tmp_dir)
+    return await _run_helper(args, timeout=config.DOWNLOAD_TIMEOUT_SEC, cwd=dest)
 
 
 # ─── ffmpeg: нарезка одним проходом ───────────────────────────────────────────

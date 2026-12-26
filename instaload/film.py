@@ -1,6 +1,7 @@
 """Профили DeepSeek. У каждого чата один владелец, смена области требует нового ввода ключа."""
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import re
@@ -46,12 +47,23 @@ class Profile:
         return self.used if self.date == day() else 0
 
 
+@dataclass(frozen=True)
+class ReelGrant:
+    version: str
+    code: str
+    expires: float
+    inode: int
+    modified: int
+
+
 class Profiles:
     """Синхронные операции над маленькими файлами выполняет один event loop."""
 
     def __init__(self, base: Path):
         self.base = base
         self.pending = {}
+        # Разрешение только на один код Reels в заданном канале. Не переживает рестарт.
+        self.reels: dict[int, ReelGrant] = {}
 
     def _cipher(self, create=False):
         master = self.base / ".film-master"
@@ -81,6 +93,7 @@ class Profiles:
         atomic_write_text(path, cipher.encrypt(data).decode())
 
     def revoke(self, chat):
+        self.reels.pop(chat, None)
         self._path(chat).unlink(missing_ok=True)
         for uid, item in list(self.pending.items()):
             if item[0] == chat:
@@ -106,7 +119,29 @@ class Profiles:
             return True
         return False
 
-    async def command(self, message, bot, args):
+    async def take_reel(self, bot, chat, version, code, cookies):
+        grant = self.reels.get(chat)
+        if not grant or (grant.version, grant.code) != (version, code):
+            return None
+        self.reels.pop(chat, None)
+        if time.monotonic() >= grant.expires:
+            return None
+        profile = self.read(chat)
+        if not profile or profile.version != version or profile.scope != "channel":
+            return None
+        member = await asyncio.wait_for(bot.get_chat_member(chat, profile.owner), timeout=6)
+        current = self.read(chat)
+        if (member.status not in ADMIN or not current or current.version != version
+                or time.monotonic() >= grant.expires):
+            return None
+        path = cookies.path_for(profile.owner)
+        if path:
+            stat = path.stat()
+            if (stat.st_ino, stat.st_mtime_ns) == (grant.inode, grant.modified):
+                return path
+        return None
+
+    async def command(self, message, bot, args, *, cookies=None):
         """В группе доступны навигация и отключение. Подключение только в ЛС."""
         if message.chat.type != ChatType.PRIVATE:
             chat = message.chat_id
@@ -134,16 +169,19 @@ class Profiles:
 
         uid = message.from_user.id
         self.cancel(uid)
-        if (len(args) not in (1, 2) or not re.fullmatch(r"-[1-9]\d{0,18}|@[a-zA-Z0-9_]{4,32}", args[0])
+        single = (len(args) == 3 and args[1] == "ig"
+                  and bool(re.fullmatch(r"[a-zA-Z0-9_-]{5,32}", args[2])))
+        if ((len(args) not in (1, 2) and not single) or not re.fullmatch(r"-[1-9]\d{0,18}|@[a-zA-Z0-9_]{4,32}", args[0])
                 or (len(args) == 2 and args[1] not in ("me", "all", "off", "status", "comments", "no_comments"))):
             await message.reply_text(
                 "🎬 В группе отправь /film и выбери режим. Для канала отправь мне /film @имя_канала "
                 "или /film -1001234567890. Проверь права администратора у себя и бота.\n"
                 "/film ID comments или /film ID no_comments — включить или отключить комментарии канала\n"
+                "/film ID ig КОД — разово разрешить мои cookies для одного Reels в канале\n"
                 "/film ID status — состояние\n/film ID off — удалить ключ\n/cancel — отменить ввод")
             return
         target = int(args[0]) if args[0].startswith("-") else args[0]
-        action = args[1] if len(args) == 2 else "me"
+        action = args[1] if len(args) >= 2 else "me"
         # По числовому ID владелец может отозвать свой ключ даже после выхода из группы.
         if action == "off" and isinstance(target, int):
             existing = self.read(target)
@@ -161,6 +199,23 @@ class Profiles:
             await message.reply_text("Нужны права администратора этого чата.")
             return
         p = self.read(chat)
+        if single:
+            if (not p or p.scope != "channel" or p.owner != uid or dest.type != ChatType.CHANNEL
+                    or not cookies or getattr(message, "forward_origin", None)):
+                await message.reply_text("Нужны права владельца ключа подключённого канала.")
+                return
+            path = cookies.path_for(uid)
+            if not path:
+                await message.reply_text("Сначала добавьте cookies Instagram в личке через /cookies.")
+                return
+            stat = path.stat()
+            code = args[2]
+            self.reels[chat] = ReelGrant(p.version, code, time.monotonic() + 300, stat.st_ino, stat.st_mtime_ns)
+            await message.reply_text(
+                f"Для канала {dest.title} ({chat}) разрешена одна загрузка с вашими cookies. "
+                f"В течение 5 минут опубликуйте в нём https://www.instagram.com/reel/{code}/ "
+                "только если видео можно показывать всем подписчикам.")
+            return
         if action in ("comments", "no_comments"):
             if not p or dest.type != ChatType.CHANNEL or p.scope != "channel" or p.owner != uid:
                 await message.reply_text("Эту настройку меняет владелец ключа в подключённом канале.")

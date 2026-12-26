@@ -232,7 +232,7 @@ class InstaloadBot:
         try:
             if message.chat.type == ChatType.PRIVATE:
                 self.waiting_caption.discard(message.chat_id)
-            await self.films.command(message, bot, args)
+            await self.films.command(message, bot, args, cookies=self.cookies)
         except Exception as exc:
             if message.chat.type == ChatType.PRIVATE:
                 self.films.cancel(message.chat_id)
@@ -641,7 +641,8 @@ class InstaloadBot:
     def _resolve_cookies(self, job: Job) -> tuple[Path | None, str]:
         """(путь к cookies, 'user' | 'shared' | ''). Свои cookies пользователя всегда в приоритете."""
         if job.platform == "instagram":
-            own = self.cookies.path_for(job.user_id)
+            own = (self.cookies.path_for(job.user_id)
+                   if job.message.chat.type != ChatType.CHANNEL else None)
             if own:
                 return own, "user"
             if config.IG_COOKIES_SHARED and os.path.isfile(config.IG_COOKIES_SHARED):
@@ -742,6 +743,19 @@ class InstaloadBot:
         tmp_dir = Path(tempfile.mkdtemp(dir=config.TMP_DIR, prefix=f"{job.id}_"))
         try:
             cookies_src, owner = self._resolve_cookies(job)
+            if job.platform == "instagram" and job.film_post and self.films.reels.get(job.chat_id):
+                match = re.fullmatch(r"https?://(?:www\.)?instagram\.com/reels?/([a-zA-Z0-9_-]+)/?(?:\?[^\s]*)?",
+                                     job.url)
+                if match:
+                    try:
+                        once = await self.films.take_reel(
+                            self.app.bot, job.chat_id, job.film_version, match[1], self.cookies)
+                    except Exception as exc:
+                        log.warning("%s instagram grant: %s", job.tag, type(exc).__name__)
+                        once = None
+                    if once:
+                        cookies_src, owner = once, "once"
+                        job.url = f"https://www.instagram.com/reel/{match[1]}/"
             cookies_copy: Path | None = None
             if cookies_src:
                 # yt-dlp перезаписывает cookiefile; работаем с копией и потом сохраняем её обратно
@@ -771,17 +785,24 @@ class InstaloadBot:
                     dl_url, error = "", str(e)
 
             res = None
+            failures = []
+            reason = ""
             if dl_url:
                 fetch_mode = "on" if job.film_version and film_mode == "off" else film_mode
                 res = await media.download_ytdlp(dl_url, job.platform, tmp_dir, job.quality,
                                                  cookies_copy, referer, fetch_mode)
                 metadata, preview = res.metadata, res.preview
                 files, error = res.files, res.error
-                if res.detail and not files:
+                if job.platform == "instagram" and not files:
+                    reason = media.ig_problem(res.detail or error)
+                    failures.append(f"yt-dlp · {reason}")
+                    log.warning("%s %s", job.tag, failures[-1])
+                elif res.detail and not files:
                     log.warning("%s yt-dlp: %s", job.tag, res.detail.replace("\n", " | "))
 
-            if not files and job.platform == "instagram" and res is not None and not res.timed_out:
-                await self._edit(job.status, "⏳ Пробую как фото-пост…")
+            if (not files and job.platform == "instagram" and res is not None and not res.timed_out
+                    and reason not in ("лимит запросов Instagram", "превышен лимит размера")):
+                await self._edit(job.status, "⏳ Пробую резервную загрузку Instagram…")
                 meta = self.cookies.meta(job.user_id) if owner == "user" and job.user_id else None
                 hres = await media.download_instaloader(job.url, tmp_dir, cookies_copy,
                                                         meta.username if meta else None)
@@ -791,12 +812,27 @@ class InstaloadBot:
                 if hres.files:
                     files = hres.files
                     metadata = {"description": hres.description}
-                elif hres.error and not hres.skipped:
-                    log.warning("%s instaloader: %s", job.tag, hres.error)
-                    error = error or (
-                        "Instagram требует авторизацию. Добавь свои cookies: /cookies"
-                        if "авториз" in hres.error or "login" in hres.error.lower() else ""
-                    )
+                else:
+                    failures.append("Instaloader · " + media.ig_problem(hres.error))
+                    log.warning("%s %s", job.tag, failures[-1])
+
+            if failures and not files:
+                summary = " / ".join(failures)
+                if job.film_version:
+                    session = {"once": "разовое разрешение", "shared": "общая сессия",
+                               "user": "личная сессия"}.get(owner, "без cookies")
+                    with contextlib.suppress(Exception):
+                        self.films.note(job.chat_id, job.film_version, f"Instagram ({session}) · {summary}")
+                if job.message.chat.type == ChatType.CHANNEL:
+                    error = "Не удалось получить файл Instagram."
+                    if "лимит запросов" in summary:
+                        error = "Instagram ограничил частоту запросов. Повторите позже."
+                    elif "лимит размера" in summary:
+                        error = "Размер файла превышает лимит загрузки."
+                    if job.film_version:
+                        error += " Подробности доступны администратору в личке бота через /film ID status."
+                elif not error and "вход" in summary:
+                    error = "Instagram требует авторизацию. Проверьте cookies в личке бота."
 
             videos = [f for f in files if media.classify_file(f) == "video"]
             if len(videos) != 1:
@@ -811,7 +847,7 @@ class InstaloadBot:
                 caption = build_caption(job.url, job.platform, job.caption, with_source=bool(job.source))
 
             # сохраняем обновлённые cookies (ротация Instagram)
-            if cookies_copy and job.platform == "instagram":
+            if files and cookies_copy and job.platform == "instagram":
                 if owner == "user":
                     self.cookies.write_back(job.user_id, cookies_copy)
                 elif owner == "shared":
@@ -819,7 +855,8 @@ class InstaloadBot:
 
             if not files:
                 hint = error or DEFAULT_HINTS[job.platform]
-                if job.platform == "instagram" and owner != "user":
+                if (job.platform == "instagram" and owner != "user"
+                        and job.message.chat.type != ChatType.CHANNEL):
                     hint += f"\n💡 Добавь свои cookies Instagram — напиши {self.private_link()} команду /cookies"
                 await self._edit(job.status, f"❌ Не удалось скачать {label}.\n{hint}\n🔗 {clean_url(job.url, job.platform)}")
                 self.state.bump("failed")

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Helper для Instagram-фото и каруселей через instaloader.
+Резервная загрузка Instagram Reels, фото и каруселей через instaloader.
 
 Запускается ботом как ОТДЕЛЬНЫЙ ПРОЦЕСС (см. media.py): instaloader и requests
 не живут в процессе бота, память освобождается по завершении, зависание
@@ -23,6 +23,7 @@ import json
 import os
 import re
 import sys
+from pathlib import Path
 
 
 def emit(**data) -> None:
@@ -34,6 +35,34 @@ def natural_key(s: str) -> list:
     return [int(t) if t.isdigit() else t.lower() for t in re.split(r"(\d+)", s)]
 
 
+def save_video(context, post, directory: Path, limit: int) -> Path:
+    """Скачиваем только URL, полученный у Instaloader для этого поста."""
+    url = post.video_url
+    if not url:
+        raise ValueError("нет ссылки на видео")
+    target = directory / "reel.mp4"
+    part = directory / "reel.mp4.part"
+    try:
+        with context.get_raw(url) as response:
+            size = int(response.headers.get("Content-Length") or 0)
+            if size > limit:
+                raise ValueError("превышен лимит размера видео")
+            with part.open("wb") as stream:
+                for chunk in response.iter_content(chunk_size=128 * 1024):
+                    if stream.tell() + len(chunk) > limit:
+                        raise ValueError("превышен лимит размера видео")
+                    stream.write(chunk)
+                if size and not response.headers.get("Content-Encoding") and stream.tell() != size:
+                    raise ValueError("неполное видео")
+        with part.open("rb") as stream:
+            if stream.read(12)[4:8] != b"ftyp":
+                raise ValueError("Instagram не вернул MP4")
+        part.replace(target)
+        return target
+    finally:
+        part.unlink(missing_ok=True)
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--cookies")
@@ -41,6 +70,7 @@ def main() -> int:
     ap.add_argument("--check", action="store_true")
     ap.add_argument("--shortcode")
     ap.add_argument("--out")
+    ap.add_argument("--max-mb", type=int, default=400)
     args = ap.parse_args()
 
     try:
@@ -96,10 +126,9 @@ def main() -> int:
     try:
         post = instaloader.Post.from_shortcode(L.context, args.shortcode)
         if post.is_video and post.typename != "GraphSidecar":
-            # обычное видео — это работа yt-dlp, не дублируем
-            emit(ok=False, skipped=True, username=username, error="пост — видео")
-            return 0
-        L.download_post(post, target=args.out)
+            save_video(L.context, post, Path(args.out), args.max_mb * 1024 * 1024)
+        else:
+            L.download_post(post, target=args.out)
     except instaloader.exceptions.LoginRequiredException as e:
         emit(ok=False, username=username, error=f"нужна авторизация: {e}")
         return 6
