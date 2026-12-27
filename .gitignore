@@ -35,3 +35,17 @@ instaload.env
 # DeepSeek
 .film-master
 film-keys/
+
+# Local FilmQueue profile, grants and source lists
+filmqueue-access/
+film_queue/target.json
+film_queue/channels.txt
+film_queue/priority.txt
+film_queue/history.txt
+film_queue/data/
+film_queue/.installing
+film_queue/*.session
+film_queue/*cookies*.txt
+film_queue/*.db*
+film_queue/*.mp4
+.ruff_cache/

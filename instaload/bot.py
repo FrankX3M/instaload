@@ -94,6 +94,7 @@ class InstaloadBot:
         self.update_running = False
         self.bot_username = ""
         self.tasks: list[asyncio.Task] = []
+        self.film_queue = None
         self.app: Application = self._build_app()
 
     # ── сборка приложения ────────────────────────────────────────────────────
@@ -147,6 +148,13 @@ class InstaloadBot:
             BotCommand("caption", "Подпись под медиа (админ)"),
             BotCommand("cancel", "Отменить ввод подписи или ключа"),
         ])
+        if config.FILM_QUEUE:
+            try:
+                from .film_queue import open_gateway
+                self.film_queue = await open_gateway(self)
+            except Exception as exc:
+                # A queue configuration error must not disable normal bot traffic.
+                log.warning("FilmQueue unavailable: %s", type(exc).__name__)
         removed, freed = cleanup_stale_tmp()
         log.info("startup cleanup: %d папок, %.1f МБ", removed, freed)
         # обычные asyncio-задачи (не app.create_task): это бесконечные циклы,
@@ -157,6 +165,9 @@ class InstaloadBot:
                  self.bot_username, config.WORKERS, config.YTDLP_BIN, config.FFMPEG_BIN, config.TMP_DIR)
 
     async def _post_stop(self, app: Application) -> None:
+        if self.film_queue is not None:
+            await self.film_queue.close()
+            self.film_queue = None
         for t in self.tasks:
             t.cancel()
         await asyncio.gather(*self.tasks, return_exceptions=True)

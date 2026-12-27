@@ -1,0 +1,26 @@
+[Unit]
+Description=FilmQueue Telegram video scheduler
+Wants=network-online.target instaload.service
+After=network-online.target instaload.service
+
+[Service]
+Type=simple
+User=filmqueue
+Group=filmqueue
+WorkingDirectory=/opt/film_queue
+ExecStart=/opt/film_queue/.venv/bin/python -u /opt/film_queue/queue_bot.py run
+Restart=on-failure
+RestartSec=60
+TimeoutStopSec=30
+KillMode=control-group
+Nice=10
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+Environment=TMPDIR=/opt/film_queue/data
+Environment=PYTHONUNBUFFERED=1
+Environment=PYTHONDONTWRITEBYTECODE=1
+
+[Install]
+WantedBy=multi-user.target

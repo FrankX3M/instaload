@@ -47,6 +47,7 @@ def _which(name: str, fallback: str) -> str:
 # ─── Telegram ─────────────────────────────────────────────────────────────────
 
 BOT_TOKEN = _env("BOT_TOKEN")
+FILM_QUEUE = _env_bool("INSTALOAD_FILM_QUEUE", False)
 
 _admin_raw = _env("ADMIN_ID")
 ADMIN_ID: int | None = int(_admin_raw) if _admin_raw.isdigit() else None
